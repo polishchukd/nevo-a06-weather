@@ -287,6 +287,9 @@ smali = '''.class public Lcom/incall/apps/weather/BootReceiver;
 
     invoke-virtual {p1, v0}, Landroid/content/Context;->startActivity(Landroid/content/Intent;)V
 
+    # BG-REFRESH: планировать фоновое обновление (AlarmManager, 15 мин)
+    invoke-static {p1}, Lcom/incall/apps/weather/WeatherRefreshReceiver;->schedule(Landroid/content/Context;)V
+
     # BroadcastReceiver.onReceive — abstract, invoke-super не нужен
     return-void
 .end method
@@ -313,6 +316,175 @@ receiver = '''        <receiver android:exported="true" android:name="com.incall
 s = s.replace('</application>', receiver, 1)
 print('Added BootReceiver to manifest')
 open(mp, 'w').write(s)
+EOF
+
+# ----------------------------------------------------------------------------
+# OFFLINE: showNetworkError -> no-op. Полноэкранный оверлей "нет сети"
+# (llNetworkError/vsNetworkError + Network Settings/Retry) больше не показывается;
+# на экране остаётся последний MMKV-кэш (как у Small).
+# ----------------------------------------------------------------------------
+python3 << 'PYEOF'
+p = "build/wxpr/smali_classes2/com/incall/apps/weather/activity/WeatherActivity.smali"
+s = open(p).read()
+header = ".method private final showNetworkError(Ljava/lang/String;)V\n"
+end_marker = ".end method\n"
+if s.count(header) == 1:
+    start = s.index(header)
+    end = s.index(end_marker, start) + len(end_marker)
+    noop = header + "    .locals 0\n\n    return-void\n" + end_marker
+    s = s[:start] + noop + s[end:]
+    open(p, "w").write(s)
+    print("OFFLINE showNetworkError: -> no-op")
+else:
+    print(f"OFFLINE showNetworkError: WARNING anchor count={s.count(header)} (skipped)")
+PYEOF
+
+# ----------------------------------------------------------------------------
+# BG-REFRESH: планировать WeatherRefreshReceiver при старте приложения
+# (p0 = WeatherApplication = Context; вставляем до того, как p0 будет перезаписан)
+# ----------------------------------------------------------------------------
+python3 << 'PYEOF'
+p = "build/wxpr/smali_classes2/com/incall/apps/weather/WeatherApplication.smali"
+s = open(p).read()
+anchor = "    invoke-super {p0}, Lcom/ca/hmi/framework/app/CAApplication;->afterInitAppFrame()V\n"
+inject = anchor + "\n    invoke-static {p0}, Lcom/incall/apps/weather/WeatherRefreshReceiver;->schedule(Landroid/content/Context;)V\n"
+if "WeatherRefreshReceiver;->schedule" in s:
+    print("BG-REFRESH WeatherApplication: already present")
+elif s.count(anchor) == 1:
+    s = s.replace(anchor, inject, 1)
+    open(p, "w").write(s)
+    print("BG-REFRESH WeatherApplication: schedule() injected")
+else:
+    print(f"BG-REFRESH WeatherApplication: WARNING anchor count={s.count(anchor)} (skipped)")
+PYEOF
+
+# ----------------------------------------------------------------------------
+# BG-REFRESH: WeatherRefreshReceiver — AlarmManager.setRepeating каждые 15 мин
+# (ELAPSED_REALTIME_WAKEUP, interval=900000 мс=0xdbba0) будит процесс и вызывает
+# штатный AppWeatherViewModel.requestWeatherData() без вывода UI. Приёмник
+# регистрируется в манифесте (exported=false, action ACTION_REFRESH).
+# ----------------------------------------------------------------------------
+python3 << 'EOF'
+import os
+pkg = 'build/wxpr/smali_classes2/com/incall/apps/weather'
+os.makedirs(pkg, exist_ok=True)
+rp = os.path.join(pkg, 'WeatherRefreshReceiver.smali')
+smali = '''.class public Lcom/incall/apps/weather/WeatherRefreshReceiver;
+.super Landroid/content/BroadcastReceiver;
+.source "WeatherRefreshReceiver.java"
+
+
+# static fields
+.field private static volatile vm:Lcom/ca/hmi/weather/ue/viewmodel/AppWeatherViewModel;
+
+
+# direct methods
+.method public constructor <init>()V
+    .locals 0
+
+    invoke-direct {p0}, Landroid/content/BroadcastReceiver;-><init>()V
+
+    return-void
+.end method
+
+.method public static schedule(Landroid/content/Context;)V
+    .locals 8
+
+    const-class v0, Landroid/app/AlarmManager;
+
+    invoke-virtual {p0, v0}, Landroid/content/Context;->getSystemService(Ljava/lang/Class;)Ljava/lang/Object;
+
+    move-result-object v0
+
+    check-cast v0, Landroid/app/AlarmManager;
+
+    if-eqz v0, :cond_0
+
+    new-instance v1, Landroid/content/Intent;
+
+    const-class v2, Lcom/incall/apps/weather/WeatherRefreshReceiver;
+
+    invoke-direct {v1, p0, v2}, Landroid/content/Intent;-><init>(Landroid/content/Context;Ljava/lang/Class;)V
+
+    const-string v2, "com.incall.apps.weather.ACTION_REFRESH"
+
+    invoke-virtual {v1, v2}, Landroid/content/Intent;->setAction(Ljava/lang/String;)Landroid/content/Intent;
+
+    const v2, 0xc000000
+
+    const/16 v3, 0x3ef
+
+    invoke-static {p0, v3, v1, v2}, Landroid/app/PendingIntent;->getBroadcast(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;
+
+    move-result-object v6
+
+    # interval = 900000 мс = 15 мин (0xdbba0)
+    const-wide v4, 0xdbba0
+
+    invoke-static {}, Landroid/os/SystemClock;->elapsedRealtime()J
+
+    move-result-wide v2
+
+    add-long/2addr v2, v4
+
+    const/4 v1, 0x2
+
+    invoke-virtual/range {v0 .. v6}, Landroid/app/AlarmManager;->setRepeating(IJJLandroid/app/PendingIntent;)V
+
+    :cond_0
+    return-void
+.end method
+
+
+# virtual methods
+.method public onReceive(Landroid/content/Context;Landroid/content/Intent;)V
+    .locals 2
+
+    const-string v0, "WXDIAG"
+
+    const-string v1, "WeatherRefreshReceiver: background refresh tick"
+
+    invoke-static {v0, v1}, Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I
+
+    sget-object v0, Lcom/incall/apps/weather/WeatherRefreshReceiver;->vm:Lcom/ca/hmi/weather/ue/viewmodel/AppWeatherViewModel;
+
+    if-nez v0, :cond_0
+
+    new-instance v0, Lcom/ca/hmi/weather/ue/viewmodel/AppWeatherViewModel;
+
+    invoke-direct {v0}, Lcom/ca/hmi/weather/ue/viewmodel/AppWeatherViewModel;-><init>()V
+
+    sput-object v0, Lcom/incall/apps/weather/WeatherRefreshReceiver;->vm:Lcom/ca/hmi/weather/ue/viewmodel/AppWeatherViewModel;
+
+    :cond_0
+    const/4 v1, 0x1
+
+    invoke-virtual {v0, v1}, Lcom/ca/hmi/weather/ue/viewmodel/BaseViewModel;->setHasPermission(Z)V
+
+    invoke-virtual {v0, v1}, Lcom/ca/hmi/weather/ue/viewmodel/BaseViewModel;->setHasNetwork(Z)V
+
+    invoke-virtual {v0}, Lcom/ca/hmi/weather/ue/viewmodel/AppWeatherViewModel;->requestWeatherData()V
+
+    return-void
+.end method
+'''
+open(rp, 'w').write(smali)
+print('WeatherRefreshReceiver.smali written')
+
+mp = 'build/wxpr/AndroidManifest.xml'
+s = open(mp).read()
+if 'WeatherRefreshReceiver' not in s:
+    receiver = '''        <receiver android:exported="false" android:name="com.incall.apps.weather.WeatherRefreshReceiver">
+            <intent-filter>
+                <action android:name="com.incall.apps.weather.ACTION_REFRESH"/>
+            </intent-filter>
+        </receiver>
+    </application>'''
+    s = s.replace('</application>', receiver, 1)
+    open(mp, 'w').write(s)
+    print('Added WeatherRefreshReceiver to manifest')
+else:
+    print('WeatherRefreshReceiver already in manifest')
 EOF
 
 # ----------------------------------------------------------------------------

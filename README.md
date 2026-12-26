@@ -73,6 +73,40 @@
    sharedUserId=system -> WRITE_SECURE_SETTINGS (пишет weather_last_time в
    Settings.Global — родное поведение).
 
+## Офлайн-поведение и фоновое обновление (патчи в build_prod.sh)
+
+Два поведения, приближающих Big к легкому Small-клиенту (делаются smali-патчами
+в `scripts/build_prod.sh`, в репо хранятся только сами патчи):
+
+1. **Не показывать экран «нет сети».** `WeatherActivity.showNetworkError(...)`
+   сведён к no-op: полноэкранный оверлей `llNetworkError`/`vsNetworkError`
+   («Network Settings»/«Retry») больше не поднимается. При недоступном
+   интернете на экране остаётся последний MMKV-кэш прогноза (как у Small).
+   Заметим: даунгрейд toast-ошибок (`TOAST GUARD`/`handleWeatherError`) и
+   `sdkConnected=true` уже были в проекте ранее.
+2. **Фоновое обновление каждые 15 минут.** Новый приёмник
+   `WeatherRefreshReceiver`: `AlarmManager.setRepeating`
+   (`ELAPSED_REALTIME_WAKEUP`, интервал `900000` мс = `0xdbba0`) будит процесс и
+   вызывает штатный `AppWeatherViewModel.requestWeatherData()` (fetch ->
+   LiveData -> запись в MMKV-кэш) без вывода UI на передний план. Планирование
+   (`schedule()`) встраивается в `WeatherApplication.afterInitAppFrame()` и
+   `BootReceiver`; приёмник зарегистрирован в манифесте (`exported=false`,
+   action `com.incall.apps.weather.ACTION_REFRESH`). Это возможно headless, т.к.
+   `getSdkConnected()` захардкожен `true`, координаты берутся из
+   `Settings.Global`, а `WeatherSDK.init` выполняется на процесс.
+
+   > Исправление: в ранее переданной сборке интервал был `0xdbba00`
+   > (14 400 000 мс = 4 ч) из-за лишнего нуля в hex; здесь исправлено на
+   > `0xdbba0` = 900 000 мс = 15 мин, как и задумывалось.
+
+   Проверка на железе: logcat по тегам `WXDIAG`
+   (`WeatherRefreshReceiver: background refresh tick`) и `CALog`
+   (`requestWeatherData, hasPermission and hasNetwork and sdkConnected`).
+
+   > Ограничение: патчи не-фатальные (печатают `... WARNING` при несовпадении
+   > якоря). Перед релизом один раз прогнать `scripts/build_prod.sh` и
+   > убедиться, что `WARNING` нет. Рантайм на реальном IVI не проверялся.
+
 ## Качество воздуха (AQI)
 
 Gismeteo AQI не отдаёт (XML-прогноз содержит только метео-поля). Поэтому
